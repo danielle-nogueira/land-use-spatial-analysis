@@ -1,83 +1,56 @@
-# A grade deve estar em uma projeção métrica. Use um recorte de cada vez.
-preparar_lisa <- function(grade, recorte, snap_m) {
-  stopifnot(inherits(grade, "sf"), inherits(recorte, "sf"), "id" %in% names(grade),
-            !anyNA(grade$id), !anyDuplicated(grade$id), snap_m >= 0,
-            sf::st_crs(grade)$units_gdal %in% c("metre","meter","metres","meters"),
-            all(sf::st_is_valid(grade)), !any(sf::st_is_empty(grade)))
-  area <- sf::st_make_valid(sf::st_transform(recorte, sf::st_crs(grade)))
-  centro <- sf::st_centroid(sf::st_geometry(grade))
-  selecionada <- lengths(sf::st_intersects(centro, area)) > 0
-  if (sum(selecionada) < 4) stop("Recorte com menos de quatro células.")
-  grade[selecionada, ]
-}
+# 1. Usar exatamente a configuração, seleção e pesos do Moran Global.
+source("02_moran_global.R",encoding="UTF-8")
+alfa_lisa <- 0.05
 
-pesos_lisa <- function(g, campo, snap_m) {
-  x <- g[[campo]]
-  stopifnot(is.numeric(x), length(x) == nrow(g))
-  ok <- is.finite(x)
-  x <- x[ok]
-  if (length(x) < 4 || sd(x) == 0 || any(x < 0 | x > 100))
-    stop("Use percentuais variáveis entre 0 e 100 e ao menos quatro valores válidos.")
-  nb <- spdep::poly2nb(sf::st_geometry(g)[ok], queen = TRUE, snap = snap_m)
-  isolado <- spdep::card(nb) == 0
-  if (sum(!isolado) < 4) stop("Poucas unidades com vizinhos.")
-  w <- spdep::nb2listw(nb, style = "W", zero.policy = TRUE)
-  list(x = x, ok = ok, w = w, isolado = isolado)
-}
-
-lisa <- function(grade, recorte, inicio, fim, snap_m = 1, alfa = 0.05) {
-  stopifnot(inicio != fim, alfa > 0, alfa < 1)
-  g <- preparar_lisa(grade, recorte, snap_m)
-  n <- nrow(g)
-  classes <- c("HH","LL","HL","LH","NS","NAval")
-  calcular <- function(campo) {
-    a <- pesos_lisa(g, campo, snap_m)
-    z <- as.numeric(scale(a$x))
-    lag <- spdep::lag.listw(a$w, z, zero.policy = TRUE)
-    m <- spdep::localmoran(a$x, a$w, conditional = TRUE,
-                           alternative = "two.sided", zero.policy = TRUE)
-    p <- m[,5]
-    q <- paste0(ifelse(z > 0,"H","L"), ifelse(lag > 0,"H","L"))
-    q[which(p > alfa | z == 0 | lag == 0)] <- "NS"
-    q[a$isolado | !is.finite(p)] <- "NAval"
-    r <- data.frame(classe = rep("NAval", n), I = NA_real_, p = NA_real_,
-                    isolado = NA, z = NA_real_, lag = NA_real_)
-    r[a$ok, ] <- list(q, m[,1], p, a$isolado, z, lag)
-    r$classe <- factor(r$classe, levels = classes)
-    r
+lisa <- function(b,alfa=alfa_lisa) {
+  stopifnot(alfa>0,alfa<1)
+  gr <- c("HH","LL","HL","LH","NS","NAval")
+  anual <- matriz <- grupos <- saldo <- list()
+  cache <- new.env()
+  for(r in names(b$sel)) for(k in b$cfg$categorias) {
+    ids <- b$id[b$sel[[r]]]
+    N <- length(ids)
+    pares <- data.frame(id=ids)
+    for(y in b$cfg$anos) {
+      # 2. Teste local condicional bilateral. Lag zero não classifica isolados.
+      a <- pesos(b,r,k,y,cache)
+      z <- as.numeric(scale(a$x))
+      lag <- spdep::lag.listw(a$w,z,zero.policy=TRUE)
+      m <- spdep::localmoran(a$x,a$w,conditional=TRUE,alternative="two.sided",zero.policy=TRUE)
+      p <- m[,5]
+      q <- rep("NAval",N)
+      q[a$ok] <- ifelse(a$iso | !is.finite(p),"NAval",
+        ifelse(p>alfa | z==0 | lag==0,"NS",
+               paste0(ifelse(z>0,"H","L"),ifelse(lag>0,"H","L"))))
+      stopifnot(all(q %in% gr))
+      pares[[paste0("ano",y)]] <- q
+      anual[[length(anual)+1]] <- data.frame(r,k,y,N,sem_dado=sum(!a$ok),
+        isolados=sum(a$iso),p_indef_com_vizinho=sum(!a$iso & !is.finite(p)),
+        as.data.frame.matrix(t(table(factor(q,levels=gr)))))
+    }
+    # 3. Transições entre os mesmos IDs. Denominador: todas as células.
+    x <- pares[[2]]
+    y <- pares[[3]]
+    na <- x=="NAval" | y=="NAval"
+    tt <- as.data.frame(table(origem=factor(x,levels=gr),destino=factor(y,levels=gr)))
+    matriz[[length(matriz)+1]] <- data.frame(r,k,tt,pct=100*tt$Freq/N)
+    tipo <- ifelse(na,6,ifelse(x==y,5,match(y,c("HH","LL","NS"),nomatch=4)))
+    n <- tabulate(tipo,6)
+    stopifnot(sum(n)==N)
+    grupos[[length(grupos)+1]] <- data.frame(r,k,N,HH=n[1],LL=n[2],NS=n[3],
+      outras=n[4],inalterada=n[5],NAval=n[6])
+    # 4. Saldo anual em pontos percentuais e alternativa só com pares avaliados.
+    for(h in gr[1:2]) {
+      n1 <- sum(x==h)
+      n2 <- sum(y==h)
+      saldo[[length(saldo)+1]] <- data.frame(r,k,h,N,n_inicio=n1,n_fim=n2,
+        pp=100*(n2-n1)/N,pp_pares_sobre_total=100*(sum(y==h & !na)-sum(x==h & !na))/N)
+    }
+    salvar(b,pares,paste0("classes_",r,"_",k))
   }
-  antes <- calcular(inicio)
-  depois <- calcular(fim)
-  x <- antes$classe
-  y <- depois$classe
-  grupo <- ifelse(x == "NAval" | y == "NAval", "NAval",
-           ifelse(x == y, "Inalterada",
-           ifelse(y %in% c("HH","LL","NS"), paste("Para", y), "Outras")))
-  for (k in names(antes)) {
-    g[[paste0(k,"_inicio")]] <- antes[[k]]
-    g[[paste0(k,"_fim")]] <- depois[[k]]
-  }
-  g$transicao <- grupo
-  resumo <- function(t) transform(as.data.frame(t), pct = 100 * Freq / n)
-  anual <- data.frame(classe = classes, inicio = as.integer(table(x)),
-                      fim = as.integer(table(y)))
-  anual <- transform(anual, pct_inicio = 100*inicio/n, pct_fim = 100*fim/n,
-                     saldo_pp = 100*(fim-inicio)/n)
-  list(grade = g, anual = anual, matriz = resumo(table(origem=x, destino=y)),
-       grupos = resumo(table(grupo)))
+  # 5. Exportar tabelas sem agregar estados antes dos testes.
+  out <- lapply(list(an=anual,mat=matriz,tr=grupos,sal=saldo),function(x) do.call(rbind,x))
+  for(nm in names(out)) salvar(b,out[[nm]],nm)
+  invisible(out)
 }
-
-# Exemplo fictício em grade hexagonal.
-if (sys.nframe() == 0L) {
-  caixa <- sf::st_bbox(c(xmin=0, ymin=0, xmax=18000, ymax=18000), crs=3857)
-  area <- sf::st_sf(geometry = sf::st_as_sfc(caixa))
-  celulas <- sf::st_make_grid(area, cellsize = 2000, square = FALSE)
-  grade <- sf::st_sf(id = seq_along(celulas), geometry = celulas)
-  xy <- sf::st_coordinates(sf::st_centroid(celulas))
-  grade$inicio <- 50 + 40 * sin(xy[,1] / 3800)
-  grade$fim <- 50 + 40 * sin(xy[,2] / 3500)
-  res <- lisa(grade, area, "inicio", "fim")
-  stopifnot(sum(res$matriz$Freq) == nrow(res$grade), nrow(res$matriz) == 36)
-  for (k in c("anual","matriz","grupos"))
-    write.csv2(res[[k]], paste0("exemplo_",k,".csv"), row.names = FALSE)
-}
+if(sys.nframe()==0L) lisa(preparar())
